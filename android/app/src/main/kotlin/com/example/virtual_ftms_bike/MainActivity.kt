@@ -37,11 +37,68 @@ class MainActivity : FlutterActivity() {
     private var server: BluetoothGattServer? = null
     private var advertiser: BluetoothLeAdvertiser? = null
     private var advertisingCallback: AdvertiseCallback? = null
-    private val subscribers = mutableMapOf<String, MutableSet<UUID>>()
-    private val devices = mutableMapOf<String, BluetoothDevice>()
-    private var speed = 20.0
-    private var cadence = 60.0
-    private var power = 100
+    private val subscribers = java.util.concurrent.ConcurrentHashMap<String, MutableSet<UUID>>()
+    private val devices = java.util.concurrent.ConcurrentHashMap<String, BluetoothDevice>()
+    private var speed = 0.0
+    private var cadence = 0.0
+    private var power = 0
+    private var multiplier = 1.0
+    private var source: BluetoothGatt? = null
+    private var sourceAddress: String? = null
+    private var bridge = false
+    private var lastData = 0L
+    private var sourceStatus = "Desligada"
+    private val found = linkedMapOf<String, String>()
+    private var scanner: BluetoothLeScanner? = null
+    private val scanCallback = object : ScanCallback() {
+        override fun onScanResult(callbackType: Int, result: ScanResult) {
+            handler.post { found[result.device.address] = result.scanRecord?.deviceName ?: result.device.name ?: "Sem nome" }
+        }
+        override fun onScanFailed(errorCode: Int) { handler.post { log("SCAN ERROR $errorCode") } }
+    }
+    private fun stopScan() { try { scanner?.stopScan(scanCallback) } catch (_: Exception) {}; scanner = null }
+    private fun clearData() { speed = 0.0; cadence = 0.0; power = 0; lastData = 0 }
+    private fun correctedPower(): Int = if (bridge && (lastData == 0L || android.os.SystemClock.elapsedRealtime() - lastData > 4000 || cadence == 0.0)) 0 else kotlin.math.round(power * multiplier).toInt().coerceIn(0, 32767)
+    private fun connectSource() {
+        if (!bridge) return
+        val address = sourceAddress ?: return
+        try {
+            source?.close(); clearData(); sourceStatus = "A ligar"
+            val adapter = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+            source = adapter.getRemoteDevice(address).connectGatt(this, false, sourceCallback, BluetoothDevice.TRANSPORT_LE)
+            val attempt = source
+            handler.postDelayed({ if (bridge && source === attempt && sourceStatus != "Ligada") reconnect(attempt) }, 15000)
+        } catch (e: Exception) { log("SOURCE ${e.message}"); reconnect(source) }
+    }
+    private fun reconnect(g: BluetoothGatt?) {
+        if (source !== g) return
+        try { g?.close() } catch (_: Exception) {}
+        source = null; clearData(); sourceStatus = "A reconectar"
+        handler.removeCallbacks(retry); if (bridge) handler.postDelayed(retry, 3000)
+    }
+    private val retry = Runnable { connectSource() }
+    private val sourceCallback = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) { handler.post {
+            if (source === g) { if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED) { sourceStatus = "A descobrir serviços"; if (!g.discoverServices()) reconnect(g) } else reconnect(g) }
+        } }
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) { handler.post {
+            if (source === g) {
+                val c = g.getService(ftms)?.getCharacteristic(indoor)
+                val d = c?.getDescriptor(cccd)
+                if (status != BluetoothGatt.GATT_SUCCESS || c == null || d == null || !g.setCharacteristicNotification(c, true)) { log("Fonte sem Indoor Bike Data FTMS"); reconnect(g) }
+                else { d.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE; if (!g.writeDescriptor(d)) reconnect(g) }
+            }
+        } }
+        override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) { handler.post { if (source === g) { if (status == BluetoothGatt.GATT_SUCCESS) sourceStatus = "Ligada" else reconnect(g) } } }
+        override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) { val b = c.value?.clone() ?: return; handler.post { if (source === g && c.uuid == indoor) receive(b) } }
+        override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) { val b = value.clone(); handler.post { if (source === g && c.uuid == indoor) receive(b) } }
+    }
+    private fun receive(b: ByteArray) {
+        try {
+            val data = BikePacket.parse(b)
+            data.speed?.let { speed = it }; data.cadence?.let { cadence = it }; data.power?.let { power = it; lastData = android.os.SystemClock.elapsedRealtime() }
+        } catch (e: Exception) { log("PACKET inválido: ${e.message}") }
+    }
     private var startedAt = 0L
     private var elapsedBefore = 0L
     private var running = false
@@ -61,11 +118,18 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName).setMethodCallHandler { call, result ->
             when (call.method) {
+                "settings" -> result.success(getPreferences(0).getFloat("multiplier", 1f).toDouble())
+                "factor" -> { multiplier = (call.argument<Number>("factor") ?: 1).toDouble().coerceIn(0.5, 5.0); getPreferences(0).edit().putFloat("multiplier", multiplier.toFloat()).apply(); result.success(null) }
+                "scan" -> {
+                    if (!permissions()) { result.error("PERMISSION", "Autoriza Bluetooth e repete.", null) }
+                    else try { stopScan(); found.clear(); scanner = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter.bluetoothLeScanner; val sc = scanner ?: error("Ativa Bluetooth"); sc.startScan(scanCallback); handler.postDelayed({ if (scanner === sc) stopScan() }, 12000); result.success(null) } catch (e: Exception) { result.error("SCAN", e.message, null) }
+                }
+                "state" -> result.success(mapOf("devices" to found.map { mapOf("address" to it.key, "name" to it.value) }, "speed" to speed, "cadence" to cadence, "power" to power, "corrected" to correctedPower(), "source" to sourceStatus, "running" to running, "clients" to devices.size))
                 "start" -> {
                     speed = (call.argument<Number>("speed") ?: 20).toDouble()
                     cadence = (call.argument<Number>("cadence") ?: 60).toDouble()
                     power = (call.argument<Number>("power") ?: 100).toInt()
-                    try { start(result) } catch (e: Exception) { result.error("BLE", e.message, null) }
+                    try { start(result, call.argument<String>("address")) } catch (e: Exception) { result.error("BLE", e.message, null) }
                 }
                 "stop" -> { stop(); result.success(null) }
                 "logs" -> result.success(logs())
@@ -81,14 +145,16 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun start(result: MethodChannel.Result) {
-        if (Build.VERSION.SDK_INT >= 31 && (checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE) != PackageManager.PERMISSION_GRANTED ||
-                    checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED)) {
-            requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_ADVERTISE, Manifest.permission.BLUETOOTH_CONNECT), 101)
-            result.error("PERMISSION", "Autoriza Bluetooth e volta a carregar em Iniciar.", null)
-            return
-        }
-        stop()
+    private fun permissions(): Boolean {
+        val required = if (Build.VERSION.SDK_INT >= 31) arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_ADVERTISE, Manifest.permission.BLUETOOTH_CONNECT) else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        val missing = required.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isNotEmpty()) { requestPermissions(missing.toTypedArray(), 101); return false }; return true
+    }
+    private fun start(result: MethodChannel.Result, address: String?) {
+        if (!permissions()) { result.error("PERMISSION", "Autoriza Bluetooth e repete.", null); return }
+        stop(); stopScan(); bridge = address != null; sourceAddress = address
+        multiplier = getPreferences(0).getFloat("multiplier", 1f).toDouble()
+        if (bridge) clearData()
         log("START requested")
         val manager = getSystemService(BLUETOOTH_SERVICE) as BluetoothManager
         val adapter = manager.adapter
@@ -112,6 +178,7 @@ class MainActivity : FlutterActivity() {
         log("GATT addService requested")
         startedAt = System.currentTimeMillis()
         elapsedBefore = 0
+        if (bridge) connectSource()
         result.success("A preparar serviço FTMS")
     }
 
@@ -146,6 +213,7 @@ class MainActivity : FlutterActivity() {
     private val tick = object : Runnable {
         override fun run() {
             if (!running) return
+            if (bridge && lastData != 0L && android.os.SystemClock.elapsedRealtime() - lastData > 4000) clearData()
             val bytes = indoorData()
             indoorCharacteristic?.let { c -> notifyAll(c, bytes, false) }
             handler.postDelayed(this, 1000)
@@ -161,7 +229,7 @@ class MainActivity : FlutterActivity() {
         put16(b, 0, flags)
         put16(b, 2, (speed * 100).toInt().coerceIn(0, 65535))
         put16(b, 4, (cadence * 2).toInt().coerceIn(0, 65535))
-        put16(b, 6, power.coerceIn(0, 32767))
+        put16(b, 6, correctedPower())
         put16(b, 8, seconds)
         return b
     }
@@ -216,7 +284,7 @@ class MainActivity : FlutterActivity() {
                 value.contentEquals(byteArrayOf(1,0)) || value.contentEquals(byteArrayOf(2,0)))
             log("DESCRIPTOR WRITE ${device.address} char=${d.characteristic.uuid} value=${value.joinToString("") { "%02X".format(it.toInt() and 255) }} ok=$ok")
             if (ok) {
-                val set = subscribers.getOrPut(device.address) { mutableSetOf() }
+                val set = subscribers.getOrPut(device.address) { java.util.concurrent.ConcurrentHashMap.newKeySet<UUID>() }
                 if (value[0].toInt() == 0) set.remove(d.characteristic.uuid) else set.add(d.characteristic.uuid)
             }
             if (responseNeeded) server?.sendResponse(device, requestId, if (ok) BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED, offset, null)
@@ -242,6 +310,7 @@ class MainActivity : FlutterActivity() {
     private fun stop() {
         log("STOP requested")
         running = false
+        bridge = false; handler.removeCallbacks(retry); stopScan(); try { source?.close() } catch (_: Exception) {}; source = null; sourceStatus = "Desligada"
         handler.removeCallbacks(tick)
         try { advertisingCallback?.let { advertiser?.stopAdvertising(it) } } catch (_: Exception) { }
         advertisingCallback = null

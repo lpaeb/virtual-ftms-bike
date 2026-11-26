@@ -1,28 +1,14 @@
-# Virtual FTMS Bike — protótipo Flutter + Kotlin
+# Virtual FTMS Bike v3 — bridge experimental
+Android Flutter/Kotlin: recebe Indoor Bike Data (1826/2AD2) por BLE e anuncia FTMS virtual. Apenas a potência é multiplicada; cadência e velocidade mantêm as unidades originais. Sem potência recente (4 s) ou cadência zero transmite zero watts. Não é um potenciómetro calibrado.
 
-Aplicação Android que anuncia um dispositivo BLE FTMS virtual com velocidade, cadência e potência simuladas.
+## Instalação
+Copiar todo o conteúdo para um ramo do GitHub, incluindo .github. Em Actions > Build Android APK > Run workflow selecionar o ramo. Descarregar virtual-ftms-bike-debug-apk e instalar o APK. O workflow gera o scaffold Flutter.
 
-## Compilar sem Android Studio (GitHub Actions)
+## Teste
+1. Fechar Kinomap/MyWhoosh e outras ligações à DrumFit. Ligar a bicicleta.
+2. No POCO abrir a bridge, procurar dispositivos, autorizar Bluetooth e repetir a pesquisa se necessário. Selecionar a DrumFit e iniciar.
+3. Pedalar, verificar potência, cadência e velocidade originais. No tablet procurar Virtual FTMS Bike (FTMS) e ligar Polar diretamente ao tablet.
+4. Começar com ×1, testar ×1,5 e ×2 em treino individual. Confirmar que apenas watts mudam. Parar de pedalar e confirmar zero watts. Desligar a bicicleta e testar reconexão.
+5. Se falhar, copiar diagnóstico BLE. Manter app aberta e ecrã ligado; não existe serviço em primeiro plano. O código pressupõe FTMS padrão na DrumFit; protocolo proprietário não suportado. O servidor virtual conserva o comportamento de controlo básico da versão anterior, não controla resistência. O nome Bluetooth do telefone pode ser alterado pelo servidor existente.
 
-1. Cria um repositório GitHub vazio, por exemplo `virtual-ftms-bike`.
-2. Descompacta o ZIP e envia **o conteúdo** da pasta `virtual_ftms_bike` para a raiz do repositório, incluindo `.github/workflows/android-apk.yml` (pasta oculta).
-3. Abre **Actions > Build Android APK > Run workflow**.
-4. No fim, descarrega o artifact `virtual-ftms-bike-debug-apk`, extrai o ZIP e instala `app-debug.apk` no POCO F6 Pro.
-5. Abre a aplicação, concede as permissões Bluetooth, toca em **Iniciar bicicleta virtual**. Se as permissões foram solicitadas, toca novamente.
-6. No tablet, abre o Incyclist e procura `Virtual FTMS Bike`.
-
-## O que testa
-
-- Publicidade BLE com UUID FTMS `0x1826`.
-- Servidor GATT com Fitness Machine Feature (`0x2ACC`), Indoor Bike Data (`0x2AD2`), Control Point (`0x2AD9`) e Fitness Machine Status (`0x2ADA`).
-- Notificações periódicas com velocidade, cadência, potência e tempo decorrido.
-- Respostas básicas ao Control Point.
-
-## Limitações
-
-- **Protótipo experimental, não testado em hardware**. O Incyclist pode exigir mais funcionalidades FTMS e recusar a ligação.
-- Não lê a Cecotec; valores simulados ajustáveis nos sliders.
-- Mantém a aplicação aberta durante o teste (não há serviço Android em primeiro plano).
-- Pode ser necessário desligar temporariamente a ligação Bluetooth direta da bicicleta ao tablet.
-- O nome anunciado pode depender do fabricante/versão Android. O código tenta alterar o nome Bluetooth local; isso afeta o nome do telemóvel e pode ser bloqueado pelo sistema.
-- APK debug apenas para testes; não distribuir como versão de produção.
+Não usar potência modificada em competições nem para cálculo de carga real. Compilação Android e compatibilidade física ainda não verificadas.
